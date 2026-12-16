@@ -14,11 +14,11 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - run: pip install ruff==0.16.6
+      - run: pip install ruff==0.17.7
       - name: ruff check
         run: ruff check --no-fix .
       - name: ruff format
@@ -31,8 +31,8 @@ jobs:
     # exist. Forked pull requests do not get them and skip this job.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - run: pip install aiohttp music-assistant-models podme-api==1.4.3

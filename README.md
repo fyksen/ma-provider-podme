@@ -175,7 +175,7 @@ published `podme-api==1.4.3` does not work against today's API:
 
 | Problem | Detail |
 | --- | --- |
-| Stale User-Agent | Sends `Podme android app/6.29.3`; PodMe answers `403 Forbidden`. Git `main` bumps it to `6.38.5`, which works, but that is unreleased. |
+| Stale User-Agent | Sends `Podme android app/6.29.3`; PodMe answers `403 Forbidden`. Git `main` and the GitHub-only `v1.4.4`/`v1.4.5` releases bump it to `6.38.5`, which works, but those are not published to PyPI. |
 | `get_username` | `subscription_platform: int` receives `null` |
 | `get_user_subscription` | `adyen_subscriptions: list` receives `null` |
 | `get_user_podcasts` | `author_id: Optional[int]` receives `""` |
