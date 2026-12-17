@@ -289,7 +289,9 @@ class PodMeApi:
 
     async def get_episodes(self, podcast_id: int, limit: int | None = None) -> list[dict[str, Any]]:
         """Return the episodes of a podcast, newest first."""
-        return await self.paged(f"v2/episodes/podcast/{podcast_id}", limit=limit)
+        # the episodes endpoint accepts pages of 100, unlike the endpoints at the
+        # default page size, so take the bigger ones
+        return await self.paged(f"v2/episodes/podcast/{podcast_id}", page_size=100, limit=limit)
 
     async def get_episode(self, episode_id: int) -> dict[str, Any]:
         """Return a single episode."""

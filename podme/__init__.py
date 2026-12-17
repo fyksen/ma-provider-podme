@@ -140,8 +140,9 @@ class PodMeProvider(MusicProvider):
         password = str(self.get_setup_value(CONF_PASSWORD) or "")
         if not email or not password:
             raise LoginFailed("No PodMe account configured; re-run the provider setup")
-        # PodMe publishes no limit; Schibsted throttles repeated logins, so stay gentle
-        self.throttler = ThrottlerManager(rate_limit=2, period=1)
+        # PodMe publishes no limit; Schibsted throttles repeated *logins*, which happen
+        # once per session, so the data requests take the ard_audiothek pace of 5/s
+        self.throttler = ThrottlerManager(rate_limit=5, period=1)
         self.api = PodMeApi(
             self.mass.http_session,
             email=email,
