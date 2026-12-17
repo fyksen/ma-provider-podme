@@ -15,13 +15,14 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.models.setup_flow import SetupFlowError
-from music_assistant.providers.podme.api import REGIONS
+
+from .api import REGIONS
 
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
 CONF_EMAIL = "email"
-CONF_PASSWORD = "password"
+CONF_PASSWORD = "password"  # noqa: S105 - a config key name, not a password
 CONF_REGION = "region"
 
 _ENTRIES = (
@@ -49,7 +50,8 @@ async def run_setup(session: SetupSession) -> None:
         setup_data.update(submitted)
         try:
             await session.finish(setup_data)
-            return
         except SetupFlowError as err:
             # most likely a bad password, or Schibsted throttling repeated sign-ins
             errors = {"base": err.translation_key or str(err)}
+        else:
+            return

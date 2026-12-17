@@ -8,7 +8,7 @@ all become available in Music Assistant.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -40,8 +40,10 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.providers.podme.api import (
+
+from .api import (
     PodMeApi,
     PodMeApiError,
     PodMeAuthError,
@@ -50,7 +52,7 @@ from music_assistant.providers.podme.api import (
     image_urls,
     parse_length,
 )
-from music_assistant.providers.podme.hls import iter_hls_audio
+from .hls import iter_hls_audio
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
@@ -62,7 +64,7 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 CONF_EMAIL = "email"
-CONF_PASSWORD = "password"
+CONF_PASSWORD = "password"  # noqa: S105 - a config key name, not a password
 CONF_REGION = "region"
 CONF_MAX_EPISODES = "max_episodes"
 # stored Schibsted session, so a restart resumes instead of logging in again
@@ -93,6 +95,7 @@ class PodMeProvider(MusicProvider):
     """Podcast provider for PodMe."""
 
     api: PodMeApi
+    throttler: ThrottlerManager
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -137,11 +140,14 @@ class PodMeProvider(MusicProvider):
         password = str(self.get_setup_value(CONF_PASSWORD) or "")
         if not email or not password:
             raise LoginFailed("No PodMe account configured; re-run the provider setup")
+        # PodMe publishes no limit; Schibsted throttles repeated logins, so stay gentle
+        self.throttler = ThrottlerManager(rate_limit=2, period=1)
         self.api = PodMeApi(
             self.mass.http_session,
             email=email,
             password=password,
             region=str(self.get_setup_value(CONF_REGION) or "NO"),
+            throttler=self.throttler,
             credentials=str(stored) if stored else None,
             on_credentials=self._store_credentials,
         )
@@ -318,14 +324,21 @@ class PodMeProvider(MusicProvider):
         ):
             yield chunk
 
-    async def on_streamed(self, streamdetails: StreamDetails) -> None:
-        """Report playback back to PodMe so progress follows the account."""
-        if streamdetails.media_type != MediaType.PODCAST_EPISODE:
-            return
-        if not streamdetails.fully_played:
+    @override
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,
+    ) -> None:
+        """Report a fully played episode back to PodMe so progress follows the account."""
+        if media_type != MediaType.PODCAST_EPISODE or not fully_played:
             return
         try:
-            _, episode_id = self._split_episode_id(streamdetails.item_id)
+            _, episode_id = self._split_episode_id(prov_item_id)
             await self.api.mark_played(int(episode_id), played=True)
         except (PodMeApiError, ValueError) as err:
             self.logger.debug("Could not report playback to PodMe: %s", err)

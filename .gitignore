@@ -1,12 +1,16 @@
-# Never commit PodMe credentials or the cached Schibsted session
+# Never commit PodMe credentials or a cached Schibsted session
 .podme_token.json
 *token*.json
 *creds*.env
 .env
 
 __pycache__/
-*.py[cod]
+*.py[co]
 .venv/
-venv/
+.mypy_cache/
+.pytest_cache/
 .ruff_cache/
-*.egg-info/
+.coverage
+# the data of the server that `scripts/run.sh` starts
+.data/
+.DS_Store

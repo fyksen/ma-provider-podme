@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from music_assistant.providers.podme.api import PodMeApiError
+from .api import PodMeApiError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -101,6 +101,14 @@ class AudioPlaylist:
     segments: list[tuple[float, str]] = field(default_factory=list)
 
 
+def _parse_extinf(line: str) -> float:
+    """Return the duration of an #EXTINF line, 0.0 when it is unreadable."""
+    try:
+        return float(line.removeprefix("#EXTINF:").split(",", 1)[0])
+    except ValueError:
+        return 0.0
+
+
 def parse_audio_playlist(playlist: str) -> AudioPlaylist:
     """
     Parse a PodMe HLS audio playlist.
@@ -116,10 +124,7 @@ def parse_audio_playlist(playlist: str) -> AudioPlaylist:
         if not stripped:
             continue
         if stripped.startswith("#EXTINF:"):
-            try:
-                duration = float(stripped.removeprefix("#EXTINF:").split(",", 1)[0])
-            except ValueError:
-                duration = 0.0
+            duration = _parse_extinf(stripped)
         elif stripped.startswith("#EXT-X-MAP:"):
             parsed.init_uri = stripped.split('URI="', 1)[1].split('"', 1)[0]
         elif stripped.startswith("#EXT-X-KEY:"):
@@ -180,6 +185,21 @@ async def _fetch_bytes(session: ClientSession, url: str) -> bytes:
         raise PodMeHlsError(f"could not fetch {url.split('?', 1)[0]}: {err}") from err
 
 
+def _segment_at(segments: list[tuple[float, str]], seek_position: float) -> int:
+    """
+    Return the index of the segment holding seek_position, the last when past the end.
+
+    Seeking is segment-granular: playback begins at most one segment early, which
+    the caller yields from the index returned here.
+    """
+    elapsed = 0.0
+    for index, (duration, _uri) in enumerate(segments):
+        if elapsed + duration > seek_position:
+            return index
+        elapsed += duration
+    return len(segments)
+
+
 async def _fetch_segment(session: ClientSession, url: str, key: bytes, iv: bytes) -> bytes:
     """Return one downloaded and decrypted media segment."""
     return _decrypt_segment(await _fetch_bytes(session, url), key, iv)
@@ -227,13 +247,7 @@ async def iter_hls_audio(
 
     segments = playlist.segments
     # locate the segment containing seek_position; seeking is segment-granular
-    start = len(segments)
-    elapsed = 0.0
-    for index, (duration, _uri) in enumerate(segments):
-        if elapsed + duration > seek_position:
-            start = index
-            break
-        elapsed += duration
+    start = _segment_at(segments, seek_position)
 
     # slide a window of download tasks over the remaining segments, yielding
     # each segment in playlist order the moment it is its turn

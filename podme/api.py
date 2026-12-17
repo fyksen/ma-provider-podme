@@ -1,13 +1,13 @@
 """
 Tolerant async client for the PodMe API.
 
-Authentication is delegated to the `podme-api` package, whose Schibsted OAuth/PKCE
-flow is the hard part and works well. The data layer is deliberately our own: the
-published library parses responses into strict dataclasses, and several of them no
-longer match what PodMe returns (an `int` field arriving as `null` or `""` raises
-rather than degrading), which breaks the user's own podcast list among others. We
-read the JSON defensively instead, so a field PodMe changes costs a missing value
-rather than a dead provider.
+Authentication uses the Schibsted OAuth/PKCE flow vendored into ``schibsted_auth.py``
+from podme-api (MIT), which is the hard part and works well. The data layer is
+deliberately our own: the published library parses responses into strict dataclasses,
+and several of them no longer match what PodMe returns (an ``int`` field arriving as
+``null`` or ``""`` raises rather than degrading), which breaks the user's own podcast
+list among others. We read the JSON defensively instead, so a field PodMe changes
+costs a missing value rather than a dead provider.
 """
 
 from __future__ import annotations
@@ -16,14 +16,23 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from podme_api import PodMeDefaultAuthClient, PodMeUserCredentials
-from podme_api.auth.models import SchibstedCredentials
-from podme_api.models import PodMeRegion
+from music_assistant_models.errors import RateLimited
+
+from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
+
+from .schibsted_auth import (
+    PodMeDefaultAuthClient,
+    PodMeRegion,
+    PodMeUserCredentials,
+    SchibstedCredentials,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
     from aiohttp import ClientSession
+
+    from music_assistant.helpers.throttle_retry import ThrottlerManager
 
 LOGGER = logging.getLogger(__name__)
 
@@ -64,13 +73,14 @@ class PodMeSubscriptionRequiredError(PodMeApiError):
 class PodMeApi:
     """Minimal, tolerant wrapper around the PodMe endpoints this provider needs."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - a client takes its connection, account and callbacks
         self,
         session: ClientSession,
         email: str,
         password: str,
         region: str = "NO",
         *,
+        throttler: ThrottlerManager,
         credentials: str | None = None,
         on_credentials: Callable[[str], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
@@ -81,12 +91,15 @@ class PodMeApi:
         :param email: PodMe account email.
         :param password: PodMe account password.
         :param region: One of the keys in REGIONS.
+        :param throttler: The provider's throttler, which every request goes through.
         :param credentials: Previously stored Schibsted credentials (JSON), so a
             restart resumes the session instead of logging in again.
         :param on_credentials: Awaited with the credentials JSON whenever it changes,
             so the caller can persist it.
         """
         self.session = session
+        self.throttler = throttler
+        self.logger = LOGGER
         self.region = PodMeRegion[region.upper()] if region else PodMeRegion.NO
         self._on_credentials = on_credentials
         self._auth = PodMeDefaultAuthClient(
@@ -98,7 +111,7 @@ class PodMeApi:
         if credentials:
             try:
                 self._auth.set_credentials(SchibstedCredentials.from_json(credentials))
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - a stale session is dropped, not fatal
                 LOGGER.debug("Ignoring unusable stored credentials: %s", err)
 
     # --- auth ---------------------------------------------------------------
@@ -131,6 +144,7 @@ class PodMeApi:
 
     # --- plumbing -----------------------------------------------------------
 
+    @throttle_with_retries
     async def get(
         self, path: str, *, web: bool = False, params: dict[str, Any] | None = None
     ) -> Any:
@@ -140,6 +154,8 @@ class PodMeApi:
         :param path: Path below the api prefix, e.g. ``v2/user``.
         :param web: Use the unauthenticated ``web/api`` prefix instead of ``mobile/api``.
         :param params: Query parameters; None values are dropped.
+        :raises RateLimited: When PodMe asks us to slow down, so the throttler
+            honours the wait it asks for.
         """
         prefix = "web/api" if web else "mobile/api"
         url = f"{API_BASE}/{prefix}/{path.lstrip('/')}"
@@ -147,6 +163,11 @@ class PodMeApi:
         async with self.session.get(
             url, headers=await self._headers(auth=not web), params=query
         ) as response:
+            if response.status == 429:
+                raise RateLimited(
+                    f"PodMe rate limited {path}",
+                    backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                )
             if response.status == 404:
                 raise PodMeNotFoundError(f"PodMe has no {path}")
             if response.status in (401, 403):
@@ -158,13 +179,14 @@ class PodMeApi:
                 return None
             return json.loads(text)
 
+    @throttle_with_retries
     async def post(self, path: str, *, method: str = "POST") -> bool:
         """Send a write request, returning whether PodMe accepted it."""
         url = f"{API_BASE}/mobile/api/{path.lstrip('/')}"
         async with self.session.request(method, url, headers=await self._headers()) as response:
             return response.status in (200, 201, 202, 204)
 
-    async def paged(
+    async def paged(  # noqa: PLR0913 - the knobs of a paginated endpoint in one place
         self,
         path: str,
         *,
@@ -230,14 +252,15 @@ class PodMeApi:
 
     async def get_podcast(self, slug: str) -> dict[str, Any]:
         """Return a single podcast by slug."""
-        data = await self.get(f"v2/podcast/slug/{slug}", web=True)
+        data: dict[str, Any] = await self.get(f"v2/podcast/slug/{slug}", web=True)
         if not data:
             raise PodMeNotFoundError(f"No podcast {slug}")
         return data
 
     async def get_categories(self) -> list[dict[str, Any]]:
         """Return the podcast categories for the configured region."""
-        return await self.get("v2/podcasts/categories") or []
+        categories: list[dict[str, Any]] = await self.get("v2/podcasts/categories") or []
+        return categories
 
     async def get_category_podcasts(
         self, category_key: str, limit: int | None = None
@@ -256,7 +279,7 @@ class PodMeApi:
             limit=limit,
         )
 
-    async def follow_podcast(self, podcast_id: int, follow: bool) -> bool:
+    async def follow_podcast(self, podcast_id: int, *, follow: bool) -> bool:
         """Follow or unfollow a podcast, mirroring MA library membership."""
         return await self.post(
             f"v2/podcasts/bookmarks/{podcast_id}", method="POST" if follow else "DELETE"
@@ -270,12 +293,12 @@ class PodMeApi:
 
     async def get_episode(self, episode_id: int) -> dict[str, Any]:
         """Return a single episode."""
-        data = await self.get(f"v2/episodes/{episode_id}")
+        data: dict[str, Any] = await self.get(f"v2/episodes/{episode_id}")
         if not data:
             raise PodMeNotFoundError(f"No episode {episode_id}")
         return data
 
-    async def mark_played(self, episode_id: int, played: bool) -> bool:
+    async def mark_played(self, episode_id: int, *, played: bool) -> bool:
         """Mark an episode played or unplayed in PodMe."""
         return await self.post(
             f"v2/episodes/{episode_id}/{'played' if played else 'unplayed'}", method="PATCH"

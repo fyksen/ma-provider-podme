@@ -1,109 +1,134 @@
 [project]
-name = "ma-provider-podme"
+name = "podme"
 version = "0.1.0"
 description = "PodMe podcast provider for Music Assistant"
-readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.14"
-license = { text = "Apache-2.0" }
-dependencies = ["podme-api==1.4.3", "cryptography"]
+dependencies = []
 
-# The provider ships as a plain Music Assistant provider directory (podme/) and is
-# not installed as a package - see README.md. This file exists so contributors lint
-# with the same settings Music Assistant itself uses, keeping the code ready to
-# upstream. The [tool.ruff] sections below are taken from the Music Assistant server
-# repository (Apache-2.0).
+[dependency-groups]
+dev = [
+  # the server version this provider is developed against: a release tag or a commit after the @;
+  # scripts/server_pin.py moves it to a release, with the sendspin group below
+  "music-assistant @ git+https://github.com/music-assistant/server@2.11.0",
+  {include-group = "sendspin"},
+  "codespell==2.4.3",
+  "mypy==2.3.0",
+  "pre-commit==4.6.2",
+  "pytest==9.1.1",
+  "pytest-aiohttp==1.1.1",
+  "pytest-timeout==2.4.0",
+  "ruff==0.16.5",
+]
+# the requirements of the server's Sendspin provider, which it starts at every boot, as in
+# music_assistant/providers/sendspin/manifest.json of the server; scripts/server_pin.py copies them
+sendspin = [
+  "aiosendspin[server]==14.0.0",
+  "av==19.0.2",
+  "soxr==1.1.0",
+]
+
+[tool.uv]
+# the provider is loaded by the server from its folder, never installed as a package
+package = false
+
+[[tool.uv.index]]
+explicit = true
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+
+# the server takes torch from the CPU index; PyPI's Linux build pulls in gigabytes of GPU libraries
+[tool.uv.sources]
+torch = {index = "pytorch-cpu"}
+torchaudio = {index = "pytorch-cpu"}
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+timeout = 300
+
+[tool.mypy]
+platform = "linux"
+python_version = "3.14"
+files = ["."]
+exclude = ['^\.venv/']
+ignore_missing_imports = true
+check_untyped_defs = true
+disable_error_code = [
+  "annotation-unchecked",
+  "import-not-found",
+  "import-untyped",
+]
+disallow_any_generics = true
+disallow_incomplete_defs = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_decorators = true
+disallow_untyped_defs = true
+enable_error_code = [
+  "ignore-without-code",
+  "possibly-undefined",
+  "redundant-self",
+  "truthy-iterable",
+]
+extra_checks = true
+local_partial_types = true
+no_implicit_optional = true
+no_implicit_reexport = true
+show_error_codes = true
+strict_equality = true
+strict_optional = true
+warn_no_return = true
+warn_redundant_casts = true
+warn_return_any = true
+warn_unreachable = true
+warn_unused_configs = true
+warn_unused_ignores = true
 
 [tool.ruff]
-fix = true
-show-fixes = true
-
 line-length = 100
 target-version = "py314"
 
-[tool.ruff.lint.pydocstyle]
-# Use Sphinx-style docstrings with :param: syntax
-# pep257 is the base convention, we enforce Sphinx-style parameters separately
-convention = "pep257"
-
-[tool.ruff.lint.pylint]
-
-max-args = 10
-max-branches = 25
-max-returns = 15
-max-statements = 50
-
 [tool.ruff.format]
-# Force Linux/macOS line endings
 line-ending = "lf"
 
 [tool.ruff.lint]
+select = ["ALL"]
+# the multi-line docstring summary starts on the line after the quotes
+extend-select = ["D213"]
 ignore = [
   "ANN002", # Just annoying, not really useful
   "ANN003", # Just annoying, not really useful
   "ANN401", # Opinioated warning on disallowing dynamically typed expressions
+  "ARG002", # A provider implements methods whose arguments it does not always need
+  "ASYNC109", # Not relevant, since we use helpers with configurable timeouts
+  "ASYNC240", # Not relevant, we use asyncio not trio/anyio
+  "COM812", # Conflicts with the Ruff formatter
+  "CPY001", # Just annoying, not really useful
   "D203", # Conflicts with other rules
   "D417", # False positives in some occasions
+  "E501", # Handled by ruff formatter
   "EM101", # Just annoying, not really useful
   "EM102", # Just annoying, not really useful
   "FIX002", # Just annoying, not really useful
+  "N818", # Just annoying, not really useful
   "PLR2004", # Just annoying, not really useful
-  "PGH004", # Just annoying, not really useful
-  "PD011", # Just annoying, not really useful
   "S101", # assert is often used to satisfy type checking
   "TC001", # Just annoying, not really useful
   "TC003", # Just annoying, not really useful
   "TD002", # Just annoying, not really useful
   "TD003", # Just annoying, not really useful
-  "TD004", # Just annoying, not really useful
   "TRY003", # Just annoying, not really useful
-  "TRY400", # Just annoying, not really useful
-  "COM812", # Conflicts with the Ruff formatter
-  "ASYNC109", # Not relevant, since we use helpers with configurable timeouts
-  "ASYNC110", # Use `asyncio.Event` instead of awaiting `asyncio.sleep` in a `while` loop
-  "N818", # Just annoying, not really useful
-  "E501", # Handled by ruff formatter
-  "ASYNC240", # Not relevant, we use asyncio not trio/anyio
-  "UP047", # Not yet ready to migrate to type parameters
-  "PLW0108", # Just annoying, not really useful
-  "CPY001", # Just annoying, not really useful
-  "LOG004", # Just annoying, not really useful
-  "FURB110", # Just annoying, not really useful  # TEMPORARY DISABLED rules  # The below rules must be enabled later one-by-one !
-  "BLE001",
-  "FBT001",
-  "FBT002",
-  "FBT003",
-  "ANN001",
-  "ANN202",
-  "PTH118",
-  "PTH120",
-  "PTH123",
-  "G004",
-  "S104",
-  "S105",
-  "S106",
-  "SLF001",
-  "SIM102",
-  "PERF401",
-  "ARG002",
-  "S311",
-  "TRY301",
-  "PLR0912",
-  "B904",
-  "S324",
-  "ERA001",
-  "C901",
-  "S304",
-  "TRY300",
-  "S608",
-  "ANN204",
-  "ISC004", # To implement later
-  "PLR0917", # To implement later
 ]
 
-select = ["ALL"]
-# Enforce the multi-line docstring summary on the second line (the pep257 convention disables both
-# D212 and D213; we re-enable D213 so our "summary starts on the next line" style is checked).
-extend-select = ["D213"]
+[tool.ruff.lint.pydocstyle]
+# Sphinx-style docstrings with :param:
+convention = "pep257"
+
+[tool.ruff.lint.per-file-ignores]
+# command line scripts
+"scripts/**" = ["INP001", "T201"]
 
 [tool.ruff.lint.flake8-pytest-style]
 fixture-parentheses = false
@@ -112,10 +137,5 @@ mark-parentheses = false
 [tool.ruff.lint.isort]
 known-first-party = ["music_assistant", "podme"]
 
-[tool.ruff.lint.mccabe]
-max-complexity = 25
-
-[tool.ruff.lint.per-file-ignores]
-# the test harness is a standalone script, not a pytest suite: it stubs modules,
-# prints results and exits with a status code
-"tests/*" = ["ALL"]
+[tool.codespell]
+skip = "uv.lock,LICENSE,*/translations/*"

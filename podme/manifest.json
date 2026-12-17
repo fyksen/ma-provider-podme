@@ -1,13 +1,16 @@
 {
   "type": "music",
   "domain": "podme",
+  "stage": "beta",
   "name": "PodMe",
   "description": "Stream podcasts from PodMe, the Nordic podcast service. Requires a PodMe account; premium titles need an active subscription.",
   "codeowners": ["@fyksen"],
-  "stage": "beta",
-  "requirements": ["podme-api==1.4.3", "cryptography"],
-  "documentation": "https://podme.com",
-  "credits": ["[podme_api](https://github.com/bendikrb/podme_api) by Bendik R. Brenne (MIT)"],
+  "provides": ["podcast"],
+  "requirements": [],
+  "documentation": "https://github.com/fyksen/ma-provider-podme-radio#readme",
+  "credits": [
+    "Schibsted authentication vendored from [podme_api](https://github.com/bendikrb/podme_api) v1.4.3 by Bendik R. Brenne (MIT)"
+  ],
   "multi_instance": false,
-  "icon": "mdi-podcast"
+  "icon": "podcast"
 }

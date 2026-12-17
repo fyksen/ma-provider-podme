@@ -21,6 +21,7 @@
     }
   },
   "manifest": {
+    "name": "PodMe",
     "description": "Stream podcasts from PodMe, the Nordic podcast service. Requires a PodMe account; premium titles need an active subscription."
   }
 }
