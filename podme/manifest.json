@@ -7,7 +7,7 @@
   "codeowners": ["@fyksen"],
   "provides": ["podcast"],
   "requirements": [],
-  "documentation": "https://github.com/fyksen/ma-provider-podme-radio#readme",
+  "documentation": "https://github.com/fyksen/ma-provider-podme#readme",
   "credits": [
     "Schibsted authentication vendored from [podme_api](https://github.com/bendikrb/podme_api) v1.4.3 by Bendik R. Brenne (MIT)"
   ],
