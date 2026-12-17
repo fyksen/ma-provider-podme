@@ -32,24 +32,19 @@ jobs:
       - run: uv run codespell
 
   test:
-    name: Tests (live PodMe API)
+    name: Tests
     runs-on: ubuntu-latest
-    # The test signs in to a real PodMe account, so it only runs where the secrets
-    # exist. Forked pull requests do not get them and skip this job.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: uv sync --locked
-      - name: Provider end-to-end
-        env:
-          PODME_EMAIL: ${{ secrets.PODME_EMAIL }}
-          PODME_PASSWORD: ${{ secrets.PODME_PASSWORD }}
-          PODME_REGION: ${{ secrets.PODME_REGION }}
-        # the live test skips itself when the secrets are empty
-        run: uv run pytest
+      # the live PodMe test runs locally with a real account in the environment (a
+      # gitignored .env): Schibsted rejects sign-ins from CI runners by region and
+      # throttles repeated logins, so here the account-less suite checks the files
+      # and loads the provider into a real server, and the live test skips itself
+      - run: uv run pytest
 
   # the checks every release gets in the catalog: the manifest, the requirements against a
   # channel and loading the provider in the server image of that channel

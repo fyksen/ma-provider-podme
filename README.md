@@ -137,11 +137,13 @@ You need [Docker](https://www.docker.com/products/docker-desktop/) and
   as its local provider folder. Add the provider under Settings → Music sources and
   sign in.
 - `uv run pytest` checks the manifest, the texts and the icon, and boots a real
-  server that loads the provider as a community provider. With `PODME_EMAIL` and
-  `PODME_PASSWORD` in the environment it also signs in and drives the live API:
+  server that loads the provider as a community provider. With a PodMe account in
+  the environment — a gitignored `.env` file with `PODME_EMAIL`, `PODME_PASSWORD`
+  and optionally `PODME_REGION` works — it also signs in and drives the live API:
   library, browse, search, episodes and real playback bytes, both the plain MP3 and
-  the encrypted-HLS video path. Each run signs in once; wait a minute between runs,
-  Schibsted throttles repeated logins.
+  the encrypted-HLS video path. Schibsted rejects sign-ins from CI runners by region
+  and throttles repeated logins, so this live part is a local run; in CI the live
+  test skips itself. Wait a minute between local runs.
 - `uv run ruff check .`, `uv run ruff format .`, `uv run mypy` and
   `uv run codespell` must pass; `uv run pre-commit install` runs them on every commit.
 
