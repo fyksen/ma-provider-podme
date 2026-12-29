@@ -8,6 +8,7 @@ throttles repeated logins, so wait a minute before running it again.
 
 import os
 from collections.abc import AsyncGenerator
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 import aiohttp
@@ -108,6 +109,14 @@ async def _exercise(podme: PodMeProvider, slug: str) -> None:
     assert (details.duration or 0) > 0
     assert details.can_seek
     assert details.allow_seek
+
+    # the resume point of the episode about to play is read live from PodMe
+    fully_played, resume_ms, stamp = await podme.get_resume_position(
+        newest.item_id, MediaType.PODCAST_EPISODE
+    )
+    assert isinstance(fully_played, bool)
+    assert resume_ms >= 0
+    assert stamp is None or isinstance(stamp, datetime)
 
     if details.stream_type == StreamType.CUSTOM:
         # a video episode: the provider itself yields the decrypted fMP4 audio

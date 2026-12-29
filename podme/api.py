@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.errors import RateLimited
@@ -21,6 +22,7 @@ from music_assistant_models.errors import RateLimited
 from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
 
 from .schibsted_auth import (
+    PodMeApiAuthenticationError,
     PodMeDefaultAuthClient,
     PodMeRegion,
     PodMeUserCredentials,
@@ -120,6 +122,13 @@ class PodMeApi:
         """Return a valid access token, refreshing or logging in as needed."""
         try:
             token = await self._auth.async_get_access_token()
+        except PodMeApiAuthenticationError as err:
+            # Schibsted refused the sign-in: a wrong password, or a session that
+            # was revoked on the account
+            raise PodMeAuthError(f"PodMe login failed: {err}") from err
+        except PodMeApiError:
+            # a connection problem is transient and says nothing about the account
+            raise
         except Exception as err:
             raise PodMeAuthError(f"PodMe login failed: {err}") from err
         # persist whatever came back, so a restart does not repeat the OAuth dance;
@@ -180,10 +189,24 @@ class PodMeApi:
             return json.loads(text)
 
     @throttle_with_retries
-    async def post(self, path: str, *, method: str = "POST") -> bool:
-        """Send a write request, returning whether PodMe accepted it."""
+    async def post(
+        self, path: str, *, method: str = "POST", body: dict[str, Any] | None = None
+    ) -> bool:
+        """
+        Send a write request, returning whether PodMe accepted it.
+
+        :param path: Path below the mobile/api prefix, e.g. ``v2/episodes/1/completed``.
+        :param method: The HTTP method to use.
+        :param body: Optional JSON body to send.
+        :raises PodMeAuthError: When PodMe refuses the request's credentials.
+        """
         url = f"{API_BASE}/mobile/api/{path.lstrip('/')}"
-        async with self.session.request(method, url, headers=await self._headers()) as response:
+        kwargs: dict[str, Any] = {"headers": await self._headers()}
+        if body is not None:
+            kwargs["json"] = body
+        async with self.session.request(method, url, **kwargs) as response:
+            if response.status in (401, 403):
+                raise PodMeAuthError(f"PodMe refused the request ({response.status})")
             return response.status in (200, 201, 202, 204)
 
     async def paged(  # noqa: PLR0913 - the knobs of a paginated endpoint in one place
@@ -301,9 +324,42 @@ class PodMeApi:
         return data
 
     async def mark_played(self, episode_id: int, *, played: bool) -> bool:
-        """Mark an episode played or unplayed in PodMe."""
+        """
+        Mark an episode completed or uncompleted in PodMe.
+
+        The endpoints are PodMe's own ``completed``/``uncompleted`` ones; the
+        ``played``/``unplayed`` paths that an older podme-api used answer 404.
+
+        :param episode_id: The numeric PodMe episode id.
+        :param played: Whether the episode was played to the end.
+        """
         return await self.post(
-            f"v2/episodes/{episode_id}/{'played' if played else 'unplayed'}", method="PATCH"
+            f"v2/episodes/{episode_id}/{'completed' if played else 'uncompleted'}",
+            method="PATCH",
+        )
+
+    async def report_progress(self, episode_id: int, position: int, *, playing: bool) -> bool:
+        """
+        Report the current playback position of an episode to PodMe.
+
+        This is the player-update call PodMe's own app makes while listening,
+        so the account's resume position follows Music Assistant. The service
+        requires a play action: 0 keeps the listening session alive and 1 ends
+        it, which is whether playback is still going. PodMe's own reads of the
+        position lag this call by a few seconds.
+
+        :param episode_id: The numeric PodMe episode id.
+        :param position: The playback position in seconds.
+        :param playing: Whether playback is still going.
+        """
+        return await self.post(
+            "v3/episodes/player-update",
+            body={
+                "episodeId": episode_id,
+                "currentSpotSec": max(int(position), 0),
+                "playMode": None,
+                "playAction": 0 if playing else 1,
+            },
         )
 
     async def get_stream_url(self, episode: dict[str, Any]) -> str:
@@ -328,6 +384,61 @@ class PodMeApi:
 
 
 # --- value parsers ----------------------------------------------------------
+
+
+def display_name_of_user(user: dict[str, Any]) -> str | None:
+    """
+    Return the name PodMe's own apps show for the account, if it carries one.
+
+    PodMe documents no stable field for it, so the known candidates are tried in
+    turn and the e-mail's local part stands in when none is set.
+
+    :param user: The ``v2/user`` payload of the account.
+    """
+    for key in ("fullName", "displayName", "name", "username"):
+        value = user.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    email = user.get("email")
+    if isinstance(email, str) and "@" in email:
+        return email.rsplit("@", 1)[0]
+    return None
+
+
+def episode_completed(item: dict[str, Any]) -> bool:
+    """
+    Return whether the account finished the episode.
+
+    ``hasCompleted`` is PodMe's finished flag; ``hasPlayed`` stays false even on
+    episodes with progress, so it only stands in when the finished flag is absent.
+
+    :param item: An episode payload from any of the episode endpoints.
+    """
+    value = item.get("hasCompleted")
+    if value is None:
+        value = item.get("hasPlayed")
+    return bool(value)
+
+
+def parse_playinfo_timestamp(value: Any) -> datetime | None:
+    """
+    Return when the account's progress was last updated, when PodMe set it.
+
+    PodMe sends the .NET default date on every episode never touched, which is
+    no timestamp at all.
+
+    :param value: The ``playInfoUpdatedAt`` field of an episode payload.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    # a date from before PodMe existed is the service's "never" placeholder
+    if stamp.year < 2000:
+        return None
+    return stamp
 
 
 def parse_length(value: Any) -> int:

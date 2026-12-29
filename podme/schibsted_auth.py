@@ -260,10 +260,22 @@ class PodMeDefaultAuthClient:
             raise PodMeApiConnectionTimeoutError(
                 "Timeout occurred while trying to authorize with PodMe"
             ) from exception
+        except aiohttp.ClientResponseError as exception:
+            # 400 is how Schibsted's token endpoint says no: a wrong password ends
+            # the flow here, and so does a revoked refresh token. A caller must be
+            # able to tell a rejected sign-in from an unreachable host, which the
+            # generic connection error below would hide.
+            if exception.status in (
+                HTTPStatus.BAD_REQUEST,
+                HTTPStatus.UNAUTHORIZED,
+                HTTPStatus.FORBIDDEN,
+            ):
+                raise PodMeApiAuthenticationError(
+                    f"Schibsted refused the sign-in (HTTP {exception.status})"
+                ) from exception
+            msg = f"Error occurred while communicating with PodMe/Schibsted API: {exception}"
+            raise PodMeApiConnectionError(msg) from exception
         except (aiohttp.ClientError, socket.gaierror) as exception:
-            status = getattr(exception, "status", None)
-            if status == HTTPStatus.BAD_REQUEST:
-                raise PodMeApiError("Bad request syntax or unsupported method") from exception
             msg = f"Error occurred while communicating with PodMe/Schibsted API: {exception}"
             raise PodMeApiConnectionError(msg) from exception
         return response

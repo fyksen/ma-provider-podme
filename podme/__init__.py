@@ -8,9 +8,17 @@ all become available in Music Assistant.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, override
+import time
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, TypeVar, override
 
-from music_assistant_models.config_entries import ConfigEntry
+import aiohttp
+from music_assistant_models.background_task import TaskSchedule
+from music_assistant_models.config_entries import (
+    ConfigActionResult,
+    ConfigEntry,
+    ProviderError,
+)
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -20,6 +28,8 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    ActionUnavailable,
+    InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
     UnplayableMediaError,
@@ -39,6 +49,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
@@ -49,19 +60,25 @@ from .api import (
     PodMeAuthError,
     PodMeNotFoundError,
     PodMeSubscriptionRequiredError,
+    display_name_of_user,
+    episode_completed,
     image_urls,
     parse_length,
+    parse_playinfo_timestamp,
 )
 from .hls import iter_hls_audio
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Sequence
 
+    from aiohttp import ClientSession
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+
+_T = TypeVar("_T")
 
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"  # noqa: S105 - a config key name, not a password
@@ -69,10 +86,23 @@ CONF_REGION = "region"
 CONF_MAX_EPISODES = "max_episodes"
 # stored Schibsted session, so a restart resumes instead of logging in again
 CONF_CREDENTIALS = "credentials"
+# the account's name, collected at sign-in so instances can be told apart
+CONF_DISPLAY_NAME = "display_name"
+CONF_SIGNED_IN_AS = "signed_in_as"
+CONF_CHECK_LOGIN = "check_login"
+
+# a bare slug: the tasks controller resolves it under the background_task group
+CHECK_LOGIN_TASK_ID = "check_podme_login"
+CHECK_LOGIN_INTERVAL_HOURS = 6
+
+# the message account calls fail fast with once the sign-in is known to be rejected
+SIGNIN_EXPIRED_MESSAGE = "The PodMe sign-in is no longer accepted"
 
 CACHE_CATEGORIES = 3600 * 24
 CACHE_PODCAST = 3600 * 6
-CACHE_EPISODES = 3600 * 2
+# an episode listing carries the account's progress with it, so it is re-read
+# at Music Assistant's own listing pace rather than held for hours
+CACHE_EPISODES = 15 * 60
 CACHE_SEARCH = 3600 * 12
 
 SUPPORTED_FEATURES = {
@@ -95,6 +125,7 @@ class PodMeProvider(MusicProvider):
     """Podcast provider for PodMe."""
 
     api: PodMeApi
+    http_session: ClientSession
     throttler: ThrottlerManager
 
     @property
@@ -113,9 +144,23 @@ class PodMeProvider(MusicProvider):
 
         The account details are deliberately absent: config entries are resolved from an
         existing provider instance, so they cannot be collected when the provider is first
-        added. They live in setup_flow.py and are read back with get_setup_value.
+        added. They live in setup_flow.py and are read back with get_setup_value. The
+        settings surface shows whose account the instance holds instead.
         """
+        display_name = str(self.get_setup_value(CONF_DISPLAY_NAME) or "")
         return (
+            ConfigEntry(
+                key=CONF_SIGNED_IN_AS,
+                type=ConfigEntryType.LABEL,
+                translation_params=[display_name],
+                hidden=not display_name,
+            ),
+            ConfigEntry(
+                key=CONF_CHECK_LOGIN,
+                type=ConfigEntryType.ACTION,
+                action=CONF_CHECK_LOGIN,
+                required=False,
+            ),
             ConfigEntry(
                 key=CONF_MAX_EPISODES,
                 type=ConfigEntryType.INTEGER,
@@ -131,6 +176,38 @@ class PodMeProvider(MusicProvider):
             ),
         )
 
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | ConfigActionResult | None:
+        """
+        Check the PodMe sign-in on demand when the check-login button is pressed.
+
+        :param action: The action id of the pressed button.
+        :raises InvalidDataError: When PodMe no longer accepts the sign-in.
+        :raises ActionUnavailable: When PodMe cannot be reached to check it.
+        """
+        if action != CONF_CHECK_LOGIN:
+            return await super().handle_config_action(action)
+        try:
+            await self.api.get_user()
+        except PodMeAuthError as err:
+            self._mark_signin_expired(err)
+            raise InvalidDataError(
+                f"{SIGNIN_EXPIRED_MESSAGE}: {err}",
+                translation_key="signin_expired",
+                translation_owner=self.translation_owner,
+            ) from err
+        except PodMeApiError as err:
+            raise ActionUnavailable(
+                f"PodMe could not be reached to check the sign-in: {err}"
+            ) from err
+        self._clear_signin_expired()
+        return ConfigActionResult(
+            message="The PodMe sign-in is valid; your podcasts and progress are syncing.",
+            translation_key="check_login_valid",
+        )
+
+    @override
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
         self.max_episodes = int(str(self.config.get_value(CONF_MAX_EPISODES) or 0))
@@ -140,11 +217,22 @@ class PodMeProvider(MusicProvider):
         password = str(self.get_setup_value(CONF_PASSWORD) or "")
         if not email or not password:
             raise LoginFailed("No PodMe account configured; re-run the provider setup")
+        self._signin_expired = False
+        # episode id -> the progress a play report sent, served to the listings
+        # until they have re-read it from PodMe
+        self._reported_progress: dict[int, dict[str, Any]] = {}
+        self._reported_progress_at: dict[int, float] = {}
+        # podcast id -> when its episode listing was last fetched from PodMe
+        self._episodes_fetched_at: dict[int, float] = {}
+        # a session of the instance's own: Schibsted's login flow sets cookies, and on
+        # the server's shared session the jar would carry one account's cookies into
+        # the next account's requests
+        self.http_session = create_clientsession(self.mass, cookie_jar=aiohttp.CookieJar())
         # PodMe publishes no limit; Schibsted throttles repeated *logins*, which happen
         # once per session, so the data requests take the ard_audiothek pace of 5/s
         self.throttler = ThrottlerManager(rate_limit=5, period=1)
         self.api = PodMeApi(
-            self.mass.http_session,
+            self.http_session,
             email=email,
             password=password,
             region=str(self.get_setup_value(CONF_REGION) or "NO"),
@@ -155,9 +243,48 @@ class PodMeProvider(MusicProvider):
         # slug -> numeric id; the episode endpoints are keyed by id, the rest by slug
         self._podcast_ids: dict[str, int] = {}
         try:
-            await self.api.get_user()
+            user = await self.api.get_user()
         except PodMeAuthError as err:
+            await self.http_session.close()
             raise LoginFailed(f"Could not sign in to PodMe: {err}") from err
+        except Exception:
+            # the load failed before the provider was registered, so nothing will
+            # close the session on its behalf
+            await self.http_session.close()
+            raise
+        # the account's name tells the household's instances apart, and proves whose
+        # session this is: trust it over whatever an earlier run stored. PodMe's
+        # account API carries no name of its own, so the e-mail's local part stands in
+        name = display_name_of_user(user) or email.partition("@")[0]
+        if str(self.get_setup_value(CONF_DISPLAY_NAME) or "") != (name or ""):
+            self._update_setup_data(CONF_DISPLAY_NAME, name)
+        # a sign-in error an earlier run recorded must not keep flagging a
+        # session that just proved valid
+        stale = self.config.last_error
+        if stale is not None and stale.error_code == LoginFailed.error_code:
+            self.mass.config.update_provider_last_error(self.instance_id, None)
+        self.mass.tasks.register_scheduled_task(
+            task_id=f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
+            name="Check PodMe login",
+            handler=self._check_podme_login,
+            schedule=TaskSchedule.hourly(every=CHECK_LOGIN_INTERVAL_HOURS),
+            translation_key=CHECK_LOGIN_TASK_ID,
+            translation_owner=self.translation_owner,
+        )
+
+    @override
+    async def unload(self, is_removed: bool = False) -> None:
+        """Stop the scheduled login check and close the instance's private HTTP session."""
+        self.mass.tasks.unregister_scheduled_task(
+            f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
+            clear_persisted_state=is_removed,
+        )
+        await self.http_session.close()
+
+    @property
+    def instance_name_postfix(self) -> str | None:
+        """Return the account's name, to tell the instances apart."""
+        return str(self.get_setup_value(CONF_DISPLAY_NAME) or "") or None
 
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
@@ -176,6 +303,74 @@ class PodMeProvider(MusicProvider):
             self.instance_id, CONF_CREDENTIALS, credentials, encrypted=True
         )
 
+    # --- account guard ------------------------------------------------------
+
+    async def _account(self, call: Awaitable[_T]) -> _T:
+        """
+        Await a PodMe account call, flagging the provider when the sign-in is rejected.
+
+        :param call: The account API call to await; it is closed unstarted when the
+            sign-in is already known to be rejected.
+        :raises LoginFailed: When the sign-in is known or found to be rejected.
+        """
+        if self._signin_expired:
+            # PodMe already rejected the sign-in: fail fast instead of calling again
+            close = getattr(call, "close", None)
+            if close is not None:
+                close()
+            raise LoginFailed(SIGNIN_EXPIRED_MESSAGE)
+        try:
+            return await call
+        except PodMeAuthError as err:
+            self._mark_signin_expired(err)
+            raise LoginFailed(SIGNIN_EXPIRED_MESSAGE) from err
+
+    def _mark_signin_expired(self, err: PodMeAuthError) -> None:
+        """
+        Record that PodMe rejected the sign-in, so the UI asks for the account again.
+
+        The provider stays loaded - the catalogue and playback of anything already
+        resolved keep working - while the account sync waits for a fresh setup.
+
+        :param err: The rejection PodMe or Schibsted reported.
+        """
+        if self._signin_expired:
+            # already flagged; rewriting the same error every call would only be noise
+            return
+        self._signin_expired = True
+        self.logger.error("%s: %s", SIGNIN_EXPIRED_MESSAGE, err)
+        self.mass.config.update_provider_last_error(
+            self.instance_id,
+            ProviderError(
+                error_code=LoginFailed.error_code,
+                message=f"{SIGNIN_EXPIRED_MESSAGE}. Re-run the provider setup with the "
+                "account's details to restore it.",
+                translation_key="signin_expired",
+                translation_owner=self.translation_owner,
+            ),
+        )
+
+    def _clear_signin_expired(self) -> None:
+        """Drop the expired-sign-in flag and the provider error that came with it."""
+        if not self._signin_expired:
+            return
+        self._signin_expired = False
+        self.mass.config.update_provider_last_error(self.instance_id, None)
+
+    # --- sign-in health ------------------------------------------------------
+
+    async def _check_podme_login(self) -> None:
+        """Check the PodMe sign-in on a schedule, flagging the provider when it is rejected."""
+        try:
+            await self.api.get_user()
+        except PodMeAuthError as err:
+            self._mark_signin_expired(err)
+        except PodMeApiError as err:
+            # PodMe being unreachable says nothing about the credentials
+            self.logger.warning("Could not check the PodMe sign-in: %s", err)
+        else:
+            self._clear_signin_expired()
+
     # --- search -------------------------------------------------------------
 
     @use_cache(CACHE_SEARCH)
@@ -185,14 +380,15 @@ class PodMeProvider(MusicProvider):
         """Perform search on musicprovider."""
         if MediaType.PODCAST not in media_types:
             return SearchResults()
-        hits = await self.api.search_podcasts(search_query, limit=max(limit, 1))
+        hits = await self._account(self.api.search_podcasts(search_query, limit=max(limit, 1)))
         return SearchResults(podcasts=[self._parse_podcast(hit) for hit in hits])
 
     # --- library ------------------------------------------------------------
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve the podcasts the account follows on PodMe."""
-        for item in await self.api.get_followed_podcasts():
+        followed = await self._account(self.api.get_followed_podcasts())
+        for item in followed:
             yield self._parse_podcast(item, in_library=True)
 
     async def library_add(self, item: MediaItemType) -> bool:
@@ -200,14 +396,14 @@ class PodMeProvider(MusicProvider):
         if item.media_type != MediaType.PODCAST:
             return False
         podcast_id = await self._resolve_id(item.item_id)
-        return await self.api.follow_podcast(podcast_id, follow=True)
+        return await self._account(self.api.follow_podcast(podcast_id, follow=True))
 
     async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
         """Unfollow a podcast on PodMe."""
         if media_type != MediaType.PODCAST:
             return False
         podcast_id = await self._resolve_id(prov_item_id)
-        return await self.api.follow_podcast(podcast_id, follow=False)
+        return await self._account(self.api.follow_podcast(podcast_id, follow=False))
 
     # --- podcasts and episodes ----------------------------------------------
 
@@ -233,13 +429,21 @@ class PodMeProvider(MusicProvider):
         raw_podcast = await self._get_podcast_raw(slug)
         podcast = self._parse_podcast(raw_podcast)
         mapping = ItemMapping.from_item(podcast)
-        raw_episodes = await self._get_episodes_raw(raw_podcast["id"])
+        raw_episodes = await self._get_episodes_raw(int(raw_podcast["id"]))
         # PodMe lists newest first; MA numbers episodes oldest to newest
         positions = rank_episodes_by_date([ep.get("dateAdded") for ep in raw_episodes])
-        return [
+        episodes = [
             self._parse_episode(slug, raw, position, mapping)
             for position, raw in zip(positions, raw_episodes, strict=True)
         ]
+        # the account's listening progress marks the episodes as PodMe's own apps
+        # show them; a play report's values serve until the listing that re-read
+        # them from PodMe has folded the report into its own answer
+        self._prune_reported_progress(int(raw_podcast["id"]), raw_episodes)
+        for episode, raw in zip(episodes, raw_episodes, strict=True):
+            if (entry := self._reported_progress.get(int(raw["id"]))) is not None:
+                self._apply_progress_fields(episode, entry)
+        return episodes
 
     async def _resolve_id(self, slug: str) -> int:
         """Return the numeric podcast id for a slug."""
@@ -253,7 +457,7 @@ class PodMeProvider(MusicProvider):
         """Get streamdetails for a podcast episode."""
         _, episode_id = self._split_episode_id(item_id)
         try:
-            episode = await self.api.get_episode(int(episode_id))
+            episode = await self._account(self.api.get_episode(int(episode_id)))
             stream_url = await self.api.get_stream_url(episode)
         except PodMeNotFoundError as err:
             raise MediaNotFoundError(f"Episode not found: {episode_id}") from err
@@ -325,6 +529,40 @@ class PodMeProvider(MusicProvider):
         ):
             yield chunk
 
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, datetime | None]:
+        """
+        Return the PodMe resume point for a podcast episode.
+
+        :param item_id: The provider item id of the episode.
+        :param media_type: The media type, which must be a podcast episode.
+        """
+        if media_type != MediaType.PODCAST_EPISODE:
+            return (False, 0, None)
+
+        _, episode_id = self._split_episode_id(item_id)
+        try:
+            episode = await self._account(self.api.get_episode(int(episode_id)))
+        except LoginFailed:
+            # the provider is flagged for a fresh sign-in; there is no progress to read
+            return (False, 0, None)
+        except PodMeNotFoundError:
+            return (False, 0, None)
+        except PodMeApiError as err:
+            self.logger.warning("Could not read PodMe progress for %s: %s", item_id, err)
+            return (False, 0, None)
+
+        try:
+            position = int(episode.get("currentSpotSec") or 0) * 1000
+        except TypeError, ValueError:
+            position = 0
+        return (
+            episode_completed(episode),
+            position,
+            parse_playinfo_timestamp(episode.get("playInfoUpdatedAt")),
+        )
+
     @override
     async def on_played(
         self,
@@ -335,14 +573,51 @@ class PodMeProvider(MusicProvider):
         media_item: MediaItemType,
         is_playing: bool = False,
     ) -> None:
-        """Report a fully played episode back to PodMe so progress follows the account."""
-        if media_type != MediaType.PODCAST_EPISODE or not fully_played:
+        """
+        Report playback progress back to PodMe so it follows the account.
+
+        :param media_type: The media type of the played item.
+        :param prov_item_id: The provider item id of the episode.
+        :param fully_played: Whether the episode was played to the end.
+        :param position: The last known position, in seconds.
+        :param media_item: The full media item details.
+        :param is_playing: Whether the episode is still playing.
+        """
+        if media_type != MediaType.PODCAST_EPISODE or not isinstance(media_item, PodcastEpisode):
             return
+        # Music Assistant reports an explicit "mark as unplayed" action this way;
+        # PodMe has no equivalent to reset to, so leave the history alone.
+        if position == 0 and not fully_played and not is_playing:
+            return
+
+        _, episode_id = self._split_episode_id(prov_item_id)
+        if fully_played and (duration := int(media_item.duration or 0)) > 0:
+            position = max(position, duration)
+
         try:
-            _, episode_id = self._split_episode_id(prov_item_id)
-            await self.api.mark_played(int(episode_id), played=True)
+            if fully_played:
+                accepted = await self._account(self.api.mark_played(int(episode_id), played=True))
+            else:
+                accepted = await self._account(
+                    self.api.report_progress(int(episode_id), position, playing=is_playing)
+                )
+        except LoginFailed:
+            # _account already flagged the provider; reporting playback is best-effort
+            return
         except (PodMeApiError, ValueError) as err:
             self.logger.debug("Could not report playback to PodMe: %s", err)
+            return
+        if not accepted:
+            self.logger.warning("PodMe did not accept the playback report for %s", prov_item_id)
+            return
+        # the report serves the episode listings at once, until they have re-read
+        # it from PodMe
+        self._reported_progress[int(episode_id)] = {
+            "hasCompleted": fully_played,
+            "currentSpotSec": 0 if fully_played else position,
+            "playInfoUpdatedAt": datetime.now(UTC).isoformat(),
+        }
+        self._reported_progress_at[int(episode_id)] = time.monotonic()
 
     # --- browse -------------------------------------------------------------
 
@@ -372,7 +647,7 @@ class PodMeProvider(MusicProvider):
 
     @use_cache(CACHE_CATEGORIES)
     async def _get_categories(self) -> list[dict[str, Any]]:
-        return await self.api.get_categories()
+        return await self._account(self.api.get_categories())
 
     @use_cache(CACHE_PODCAST)
     async def _get_podcast_raw_cached(self, slug: str) -> dict[str, Any]:
@@ -390,9 +665,43 @@ class PodMeProvider(MusicProvider):
 
     @use_cache(CACHE_EPISODES)
     async def _get_episodes_raw(self, podcast_id: int) -> list[dict[str, Any]]:
-        return await self.api.get_episodes(
-            podcast_id, limit=self.max_episodes if self.max_episodes > 0 else None
-        )
+        """Return the podcast's episodes, capped at max_episodes when it is set."""
+        limit = self.max_episodes if self.max_episodes > 0 else None
+        episodes = await self._account(self.api.get_episodes(podcast_id, limit=limit))
+        # the body only runs on a cache miss, so this stamps a genuinely fresh
+        # answer - the account's progress included
+        self._episodes_fetched_at[podcast_id] = time.monotonic()
+        return episodes
+
+    def _prune_reported_progress(self, podcast_id: int, raw_episodes: list[dict[str, Any]]) -> None:
+        """
+        Drop play-report overrides that a fresh listing has overtaken.
+
+        :param podcast_id: The numeric id of the podcast the listing belongs to.
+        :param raw_episodes: The episode payloads the listing was built from.
+        """
+        fetched = self._episodes_fetched_at.get(podcast_id, 0.0)
+        for raw in raw_episodes:
+            episode_id = int(raw["id"])
+            if self._reported_progress_at.get(episode_id, 0.0) < fetched:
+                self._reported_progress.pop(episode_id, None)
+                self._reported_progress_at.pop(episode_id, None)
+
+    @staticmethod
+    def _apply_progress_fields(episode: PodcastEpisode, item: dict[str, Any]) -> None:
+        """
+        Mark an episode with the account's progress fields of a PodMe payload.
+
+        :param episode: The episode to mark.
+        :param item: A PodMe episode payload, or a play report's stand-in for one.
+        """
+        episode.fully_played = episode_completed(item)
+        if (spot := item.get("currentSpotSec")) is not None:
+            try:
+                episode.resume_position_ms = int(spot) * 1000
+            except TypeError, ValueError:
+                episode.resume_position_ms = None
+        episode.resume_position_timestamp = parse_playinfo_timestamp(item.get("playInfoUpdatedAt"))
 
     # --- parsers ------------------------------------------------------------
 
@@ -475,13 +784,7 @@ class PodMeProvider(MusicProvider):
             episode.metadata.description = str(description)
         episode.metadata.images = self._images(item)
         # PodMe tracks progress per account; surface it so MA can resume in step
-        if (played := item.get("hasPlayed")) is not None:
-            episode.fully_played = bool(played)
-        if (spot := item.get("currentSpotSec")) is not None:
-            try:
-                episode.resume_position_ms = int(spot) * 1000
-            except TypeError, ValueError:
-                episode.resume_position_ms = None
+        self._apply_progress_fields(episode, item)
         # an episode the account cannot play is listed but not streamable
         if item.get("episodeCanBePlayed") is False:
             episode.is_playable = False

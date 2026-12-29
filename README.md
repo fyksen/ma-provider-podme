@@ -19,8 +19,11 @@ repository's releases. It follows the
   region: Premium, True crime, Dokumentar, Samtaler, Samfunn, Teknologi, …).
 - **Search** podcasts by name.
 - **Playback** of premium and free episodes, as plain MP3.
-- **Progress carries across** — PodMe's own resume position and played state are read
-  into Music Assistant, and finished episodes are reported back to PodMe.
+- **Progress carries across, both ways** — episode listings are marked with the
+  account's played state and positions, playback resumes where the account left
+  off (read live, so progress made in PodMe's own apps counts), and listening
+  through Music Assistant is reported back: positions while listening, the
+  finished flag at the end.
 - **Regions** — Norway, Sweden, Denmark and Finland (see the caveat below).
 
 ## Install
@@ -33,6 +36,7 @@ catalog**, then go to **Settings → Music sources → Add provider → PodMe** 
 | E-mail / Password | Your PodMe account |
 | Region | Which PodMe catalogue to show (default Norway) |
 | Maximum episodes per podcast | 0 for all; keeps the most recent otherwise |
+| Check PodMe login | Verifies the stored sign-in at once, without waiting for the next scheduled check |
 
 The server downloads the provider from this repository's latest release, installs it
 and keeps it updated on its own; there is nothing to mount, copy or build. Updating is
@@ -41,6 +45,34 @@ a release here: the registry offers each new version to the channels it passes o
 If sign-in fails once, wait a minute before retrying: Schibsted throttles repeated
 attempts, and that looks the same as a wrong password. The session is cached after the
 first success, so this is a one-time risk.
+
+## Multiple accounts
+
+One provider instance holds one PodMe account, and the provider can be added once per
+account — the same pattern Music Assistant's Spotify provider uses. Each instance is
+named after its account: PodMe's account API exposes no display name, so the e-mail's
+local part stands in, and two accounts show up as *PodMe [fredrik]* and
+*PodMe [tea]*. Each keeps its own followed podcasts, resume positions and played
+state. A podcast that only one account follows is synced only there; a podcast both
+accounts follow appears once in the Music Assistant library, served by both.
+
+### Per-user listings and plays
+
+A podcast that both accounts follow is served by one account's instance, so its
+listing shows that account's marks. Without further setup, every user who may see
+that instance gets the same listing. To keep the whole experience per person, make
+each instance visible only to its own user — **Settings → Music sources → the
+instance → set its owner and its sharing to private** — or restrict each user's
+music sources to their own PodMe instance in their user settings. Each user's
+listings, plays and resume positions then follow their own account.
+
+When PodMe or Schibsted no longer accepts an account's sign-in — a changed password,
+or the session being revoked — the instance shows up as needing attention in
+Music Assistant's settings, the account sync stops, and re-running the provider
+setup with the account's details restores it. A scheduled check notices a revoked
+sign-in within six hours, and the **Check PodMe login** button in the instance's
+settings verifies a fresh one at once. The catalogue keeps browsing in the
+meantime.
 
 ## Notes and limitations
 
@@ -52,7 +84,13 @@ first success, so this is a one-time risk.
   you'll still see the catalogue, and free episodes play normally.
 - **Sign-in is cached.** Schibsted throttles repeated logins, so the session is
   stored (encrypted) in the provider config and reused across restarts. The provider
-  authenticates once, then refreshes.
+  authenticates once, then refreshes. Each instance of the provider holds one
+  account, with a private HTTP session so accounts cannot mix each other's cookies.
+- **Progress freshness.** Episode listings re-read the account's progress at most
+  every 15 minutes; the resume point used when playback starts is always read live,
+  and a play through Music Assistant is reflected in the listings at once. PodMe's
+  `playInfoUpdatedAt` is the .NET default date on every episode never touched, so
+  it is treated as no timestamp at all.
 - **`isPremiumUser` is not the subscription signal.** It stays `false` even with an
   active subscription; `hasAccess` on `v2/subscriptions` is the account-level truth,
   and `episodeCanBePlayed` the per-episode one. Both are used here.
@@ -117,7 +155,8 @@ All endpoints live under `https://api.podme.com`, split between an authenticated
 | Podcast | `web/api/v2/podcast/slug/{slug}` |
 | Episodes | `mobile/api/v2/episodes/podcast/{id}` |
 | Episode | `mobile/api/v2/episodes/{id}` |
-| Mark played | `mobile/api/v2/episodes/{id}/played` (PATCH) |
+| Mark played | `mobile/api/v2/episodes/{id}/completed` (PATCH), `/uncompleted` to undo |
+| Report position | `mobile/api/v3/episodes/player-update` (POST) |
 
 Episodes carry a signed Akamai MP3 URL plus HLS and Smooth Streaming variants; the
 MP3 is preferred. Item ids are the podcast `slug`, and `"{slug} {episodeId}"` for an

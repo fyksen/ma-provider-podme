@@ -11,6 +11,6 @@
   "credits": [
     "Schibsted authentication vendored from [podme_api](https://github.com/bendikrb/podme_api) v1.4.3 by Bendik R. Brenne (MIT)"
   ],
-  "multi_instance": false,
+  "multi_instance": true,
   "icon": "podcast"
 }

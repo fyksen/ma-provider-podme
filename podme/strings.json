@@ -18,7 +18,24 @@
     },
     "credentials": {
       "label": "Stored session"
+    },
+    "signed_in_as": {
+      "label": "Signed in to PodMe as {0}."
+    },
+    "check_login": {
+      "label": "Check PodMe login",
+      "description": "Verify that the stored sign-in still works, without waiting for the next scheduled check.",
+      "action_label": "Check now"
     }
+  },
+  "config_actions": {
+    "check_login_valid": "The PodMe sign-in is valid; your podcasts and progress are syncing."
+  },
+  "background_task": {
+    "check_podme_login": "Check PodMe login"
+  },
+  "errors": {
+    "signin_expired": "The PodMe sign-in is no longer accepted. Re-run the provider's setup with the account's details to restore it."
   },
   "manifest": {
     "name": "PodMe",
